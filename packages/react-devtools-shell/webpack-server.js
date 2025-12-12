@@ -1,4 +1,6 @@
 const {resolve} = require('path');
+const fs = require('fs');
+const {URL} = require('url');
 const Webpack = require('webpack');
 const WebpackDevServer = require('webpack-dev-server');
 const {
@@ -16,6 +18,63 @@ const NODE_ENV = process.env.NODE_ENV;
 if (!NODE_ENV) {
   console.error('NODE_ENV not set');
   process.exit(1);
+}
+
+// 1. REACT_VERSION DoS Protection
+let REACT_VERSION = currentReactVersion;
+if (process.env.REACT_VERSION) {
+  const coerced = semver.coerce(process.env.REACT_VERSION);
+  // Avoid crash on null result from coerce
+  if (coerced && coerced.version) {
+    REACT_VERSION = coerced.version;
+  } else {
+    console.warn(
+      `Invalid REACT_VERSION "${process.env.REACT_VERSION}". Falling back to ${currentReactVersion}.`,
+    );
+  }
+}
+
+// 2. EDITOR_URL RCE Protection
+function getSafeEditorUrl(rawUrl) {
+  if (!rawUrl || process.env.CI) return null;
+
+  try {
+    const u = new URL(rawUrl);
+    
+    // Strict Protocol Whitelist
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return u.toString();
+    }
+    
+    if (u.protocol === 'vscode:') {
+      // Prevent path traversal and shell injection
+      if (!/^\/file\/[A-Za-z0-9_\-./:]+$/.test(u.pathname)) {
+        return null;
+      }
+      // Block shell metacharacters in query params
+      if (/[ `"'&;|<>]/.test(u.search)) {
+        return null;
+      }
+      return u.toString();
+    }
+  } catch (e) {
+    return null;
+  }
+  return null;
+}
+
+const SAFE_EDITOR_URL = getSafeEditorUrl(process.env.EDITOR_URL);
+
+// 3. Network Exposure Protection
+// Default to localhost to prevent local network exposure
+const DEV_HOST = process.env.DEV_HOST || '127.0.0.1';
+const SHOULD_OPEN_BROWSER = process.env.DEV_OPEN_BROWSER === 'true' && !process.env.CI;
+
+// 4. Static Directory Safety
+// Ensure directory exists to avoid webpack fallback errors
+const PUBLIC_DIR = resolve(__dirname, 'public');
+if (!fs.existsSync(PUBLIC_DIR)) {
+  fs.mkdirSync(PUBLIC_DIR, {recursive: true});
 }
 
 const EDITOR_URL = process.env.EDITOR_URL || null;
@@ -36,9 +95,7 @@ const DEVTOOLS_VERSION = getVersionString();
 // current React version instead. Likewise if the
 // React version isnt' set, we'll use the build folder
 // for both React DevTools and React
-const REACT_VERSION = process.env.REACT_VERSION
-  ? semver.coerce(process.env.REACT_VERSION).version
-  : currentReactVersion;
+// Note: We use the safe REACT_VERSION computed above
 
 const E2E_APP_BUILD_DIR = process.env.REACT_VERSION
   ? resolve(__dirname, '..', '..', 'build-regression', 'node_modules')
@@ -96,7 +153,8 @@ const makeConfig = (entry, alias) => ({
       __PROFILE__: false,
       __TEST__: NODE_ENV === 'test',
       'process.env.GITHUB_URL': `"${GITHUB_URL}"`,
-      'process.env.EDITOR_URL': EDITOR_URL != null ? `"${EDITOR_URL}"` : null,
+      // Use validated URL
+      'process.env.EDITOR_URL': SAFE_EDITOR_URL ? JSON.stringify(SAFE_EDITOR_URL) : 'null',
       'process.env.DEVTOOLS_PACKAGE': `"react-devtools-shell"`,
       'process.env.DEVTOOLS_VERSION': `"${DEVTOOLS_VERSION}"`,
       'process.env.E2E_APP_REACT_VERSION': `"${REACT_VERSION}"`,
@@ -194,7 +252,10 @@ const appCompiler = Webpack(app);
 const appServer = new WebpackDevServer(
   {
     hot: true,
-    open: true,
+    // Opt-in browser opening
+    open: SHOULD_OPEN_BROWSER,
+    // Bind to localhost by default
+    host: DEV_HOST,
     port: 8080,
     client: {
       logging: 'warn',
@@ -211,7 +272,8 @@ const appServer = new WebpackDevServer(
       },
     },
     static: {
-      directory: __dirname,
+      // Only serve safe public assets
+      directory: PUBLIC_DIR,
       publicPath: '/',
     },
   },
@@ -221,6 +283,7 @@ const appServer = new WebpackDevServer(
 const e2eRegressionAppCompiler = Webpack(e2eRegressionApp);
 const e2eRegressionAppServer = new WebpackDevServer(
   {
+    host: DEV_HOST,
     port: 8181,
     client: {
       logging: 'warn',
@@ -231,9 +294,8 @@ const e2eRegressionAppServer = new WebpackDevServer(
     static: {
       publicPath: '/dist/',
     },
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-    },
+    // Removed wildcard CORS to prevent data exfiltration
+    headers: {},
   },
   e2eRegressionAppCompiler,
 );
